@@ -1,3 +1,8 @@
 name = "jmgc-cms-auth"
 main = "src/index.js"
 compatibility_date = "2023-03-24"
+
+# Keep the variables set in the Cloudflare dashboard (ALLOWED_DOMAINS, GITHUB_CLIENT_ID) when
+# deploying with `wrangler deploy`. Without this, a deploy deletes them: the CMS sign-in then
+# stops working (and, before the 2026-11-30 change, a missing ALLOWED_DOMAINS allowed everyone).
+keep_vars = true

@@ -1,4 +1,17 @@
 /**
+ * JMGC changes to the upstream sveltia-cms-auth code (2026-11-30):
+ *
+ * - The page that delivers the GitHub token now hands it ONLY to the window that opened it, and
+ *   only when that window is on an https:// address listed in `ALLOWED_DOMAINS`. Before, the
+ *   `site_id` check trusted whatever name the calling page gave, and the token went to whichever
+ *   page asked, so a stranger's page could open this helper while claiming to be the CMS and
+ *   collect an editor's token.
+ * - With `ALLOWED_DOMAINS` missing or empty, the helper now refuses everyone (it used to allow
+ *   everyone), so a lost dashboard setting fails safe. `keep_vars` in wrangler.toml stops
+ *   `wrangler deploy` from deleting that setting in the first place.
+ */
+
+/**
  * List of supported OAuth providers.
  */
 const supportedProviders = ['github', 'gitlab'];
@@ -11,6 +24,28 @@ const supportedProviders = ['github', 'gitlab'];
 const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
+ * Read the hostnames allowed to use this helper from `ALLOWED_DOMAINS` (comma-separated, `*` as a
+ * wildcard, e.g. `jmgcnetwork.recontra.jp`) and turn each into a regular expression source.
+ * @param {{ [key: string]: string }} env - Environment variables.
+ * @returns {string[]} Regular expression sources; empty when nothing is configured.
+ */
+const allowedHostPatterns = (env) =>
+  (env.ALLOWED_DOMAINS ?? '')
+    .split(',')
+    .map((str) => str.trim())
+    .filter(Boolean)
+    // Escape the input, then replace a wildcard for regex
+    .map((str) => `^${escapeRegExp(str).replace('\\*', '.+')}$`);
+
+/**
+ * Write a value into the page's script as JSON, with `<` escaped so that nothing in it can close
+ * the `<script>` element early.
+ * @param {any} value - Value to write.
+ * @returns {string} JavaScript literal.
+ */
+const toScript = (value) => JSON.stringify(value).replace(/</g, '\\u003c');
+
+/**
  * Output HTML response that communicates with the window opener.
  * @param {object} args - Options.
  * @param {string} [args.provider] - Backend name, e,g. `github`.
@@ -18,25 +53,29 @@ const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * @param {string} [args.error] - Error message when an OAuth token is not available.
  * @param {string} [args.errorCode] - Error code to be used to localize the error message in
  * Sveltia CMS.
+ * @param {string[]} [args.allowedHosts] - Hostname patterns from `allowedHostPatterns()`; the
+ * result is only ever handed to an opener on one of these hosts.
  * @returns {Response} Response with HTML.
  */
-const outputHTML = ({ provider = 'unknown', token, error, errorCode }) => {
+const outputHTML = ({ provider = 'unknown', token, error, errorCode, allowedHosts = [] }) => {
   const state = error ? 'error' : 'success';
   const content = error ? { provider, error, errorCode } : { provider, token };
+  const handshake = `authorizing:${provider}`;
+  const result = `authorization:${provider}:${state}:${JSON.stringify(content)}`;
 
   return new Response(
     `
       <!doctype html><html><body><script>
         (() => {
-          window.addEventListener('message', ({ data, origin }) => {
-            if (data === 'authorizing:${provider}') {
-              window.opener?.postMessage(
-                'authorization:${provider}:${state}:${JSON.stringify(content)}',
-                origin
-              );
+          const allowedHosts = ${toScript(allowedHosts)}.map((source) => new RegExp(source));
+          const isAllowed = (origin) =>
+            origin.startsWith('https://') && allowedHosts.some((re) => re.test(origin.slice(8)));
+          window.addEventListener('message', ({ data, origin, source }) => {
+            if (data === ${toScript(handshake)} && source === window.opener && isAllowed(origin)) {
+              window.opener.postMessage(${toScript(result)}, origin);
             }
           });
-          window.opener?.postMessage('authorizing:${provider}', '*');
+          window.opener?.postMessage(${toScript(handshake)}, '*');
         })();
       </script></body></html>
     `,
@@ -60,16 +99,17 @@ const handleAuth = async (request, env) => {
   const { url } = request;
   const { origin, searchParams } = new URL(url);
   const { provider, site_id: domain } = Object.fromEntries(searchParams);
+  const allowedHosts = allowedHostPatterns(env);
+  const reply = (args) => outputHTML({ ...args, allowedHosts });
 
   if (!provider || !supportedProviders.includes(provider)) {
-    return outputHTML({
+    return reply({
       error: 'Your Git backend is not supported by the authenticator.',
       errorCode: 'UNSUPPORTED_BACKEND',
     });
   }
 
   const {
-    ALLOWED_DOMAINS,
     GITHUB_CLIENT_ID,
     GITHUB_CLIENT_SECRET,
     GITHUB_HOSTNAME = 'github.com',
@@ -78,15 +118,9 @@ const handleAuth = async (request, env) => {
     GITLAB_HOSTNAME = 'gitlab.com',
   } = env;
 
-  // Check if the domain is whitelisted
-  if (
-    ALLOWED_DOMAINS &&
-    !ALLOWED_DOMAINS.split(/,/).some((str) =>
-      // Escape the input, then replace a wildcard for regex
-      (domain ?? '').match(new RegExp(`^${escapeRegExp(str.trim()).replace('\\*', '.+')}$`)),
-    )
-  ) {
-    return outputHTML({
+  // Check if the domain is whitelisted (with nothing configured, nobody is)
+  if (!allowedHosts.some((source) => new RegExp(source).test(domain ?? ''))) {
+    return reply({
       provider,
       error: 'Your domain is not allowed to use the authenticator.',
       errorCode: 'UNSUPPORTED_DOMAIN',
@@ -100,7 +134,7 @@ const handleAuth = async (request, env) => {
   // GitHub
   if (provider === 'github') {
     if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
-      return outputHTML({
+      return reply({
         provider,
         error: 'OAuth app client ID or secret is not configured.',
         errorCode: 'MISCONFIGURED_CLIENT',
@@ -119,7 +153,7 @@ const handleAuth = async (request, env) => {
   // GitLab
   if (provider === 'gitlab') {
     if (!GITLAB_CLIENT_ID || !GITLAB_CLIENT_SECRET) {
-      return outputHTML({
+      return reply({
         provider,
         error: 'OAuth app client ID or secret is not configured.',
         errorCode: 'MISCONFIGURED_CLIENT',
@@ -161,19 +195,30 @@ const handleCallback = async (request, env) => {
   const { url, headers } = request;
   const { origin, searchParams } = new URL(url);
   const { code, state } = Object.fromEntries(searchParams);
+  const allowedHosts = allowedHostPatterns(env);
+  const reply = (args) => outputHTML({ ...args, allowedHosts });
 
   const [, provider, csrfToken] =
     headers.get('Cookie')?.match(/\bcsrf-token=([a-z-]+?)_([0-9a-f]{32})\b/) ?? [];
 
   if (!provider || !supportedProviders.includes(provider)) {
-    return outputHTML({
+    return reply({
       error: 'Your Git backend is not supported by the authenticator.',
       errorCode: 'UNSUPPORTED_BACKEND',
     });
   }
 
+  // With no allowed domains configured, nobody could receive a token, so don't fetch one
+  if (!allowedHosts.length) {
+    return reply({
+      provider,
+      error: 'Your domain is not allowed to use the authenticator.',
+      errorCode: 'UNSUPPORTED_DOMAIN',
+    });
+  }
+
   if (!code || !state) {
-    return outputHTML({
+    return reply({
       provider,
       error: 'Failed to receive an authorization code. Please try again later.',
       errorCode: 'AUTH_CODE_REQUEST_FAILED',
@@ -181,7 +226,7 @@ const handleCallback = async (request, env) => {
   }
 
   if (!csrfToken || state !== csrfToken) {
-    return outputHTML({
+    return reply({
       provider,
       error: 'Potential CSRF attack detected. Authentication flow aborted.',
       errorCode: 'CSRF_DETECTED',
@@ -203,7 +248,7 @@ const handleCallback = async (request, env) => {
   // GitHub
   if (provider === 'github') {
     if (!GITHUB_CLIENT_ID || !GITHUB_CLIENT_SECRET) {
-      return outputHTML({
+      return reply({
         provider,
         error: 'OAuth app client ID or secret is not configured.',
         errorCode: 'MISCONFIGURED_CLIENT',
@@ -220,7 +265,7 @@ const handleCallback = async (request, env) => {
 
   if (provider === 'gitlab') {
     if (!GITLAB_CLIENT_ID || !GITLAB_CLIENT_SECRET) {
-      return outputHTML({
+      return reply({
         provider,
         error: 'OAuth app client ID or secret is not configured.',
         errorCode: 'MISCONFIGURED_CLIENT',
@@ -255,7 +300,7 @@ const handleCallback = async (request, env) => {
   }
 
   if (!response) {
-    return outputHTML({
+    return reply({
       provider,
       error: 'Failed to request an access token. Please try again later.',
       errorCode: 'TOKEN_REQUEST_FAILED',
@@ -265,14 +310,14 @@ const handleCallback = async (request, env) => {
   try {
     ({ access_token: token, error } = await response.json());
   } catch {
-    return outputHTML({
+    return reply({
       provider,
       error: 'Server responded with malformed data. Please try again later.',
       errorCode: 'MALFORMED_RESPONSE',
     });
   }
 
-  return outputHTML({ provider, token, error });
+  return reply({ provider, token, error });
 };
 
 export default {
