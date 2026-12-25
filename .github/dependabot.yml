@@ -1,0 +1,22 @@
+# Dependabot proposes newer versions of the packages this project uses: once a month, with all
+# the small updates together in one proposal (a "pull request" on GitHub).
+# Nothing changes until a proposal is accepted there, and each one needs testing first.
+# These packages are only tools for checking and deploying: none is part of the sign-in helper itself.
+# main is deployed by itself, so accepting a proposal redeploys the helper: try signing in afterwards.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    # Leave a new version alone for its first week: a hijacked package is usually caught within days.
+    cooldown:
+      default-days: 7
+    groups:
+      monthly:
+        patterns: ["*"]
+    ignore:
+      # Big jumps (5.x to 6.x) can break things and are done on purpose, not from a proposal.
+      # "npm outdated" lists the packages that are behind.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
